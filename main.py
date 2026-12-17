@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import uuid
 import requests
 import speech_recognition as sr
 import yt_dlp
@@ -45,11 +46,11 @@ CHANNEL_USERNAME = (os.getenv("CHANNEL_USERNAME") or "@DeqiqeTinsaeOfficial").st
 CHANNEL_URL = f"https://t.me/{CHANNEL_USERNAME.lstrip('@')}"
 YOUTUBE_API_KEY = (
     os.getenv("YOUTUBE_API_KEY")
-    or "AIzaSyCOdYr3Pua9nf3cEnXY-qKR90osDanzM-g"
+    or "የቀዳኸውን_API_KEY_እዚህ_ለጥፍ"
 ).strip()
 GEMINI_API_KEY = (
     os.getenv("GEMINI_API_KEY")
-    or "AQ.Ab8RN6KH0v6VJY9toz7Z9UAnNqNFxQn7GXNivyFRVZKcEEguGQ"
+    or "የቀዳኸውን_GEMINI_API_KEY_እዚህ_ለጥፍ"
 ).strip()
 
 # የድጋፍ፣ የአስተያየት እና የባለቤት መረጃ
@@ -67,6 +68,7 @@ BTN_EXIT_AI = "🔙 ወደ መዝሙር ፍለጋ ተመለስ"
 SEARCH_CACHE: dict[str, list[dict]] = {}
 KNOWN_USER_IDS: set[int] = set()
 ANY_URL_PATTERN = re.compile(r"(https?://\S+)", re.IGNORECASE)
+MAX_RESULTS_PER_QUERY = 10
 
 
 def _is_owner_user(update: Update) -> bool:
@@ -111,8 +113,22 @@ def stars_support_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
+def next_mezmur_keyboard(session_id: str, current_index: int, total_count: int) -> InlineKeyboardMarkup | None:
+    next_index = current_index + 1
+    if next_index >= total_count:
+        return None
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                f"Next ⏭️ ({next_index + 1}/{total_count})",
+                callback_data=f"next_mezmur:{session_id}:{next_index}",
+            )
+        ]
+    ])
+
+
 # ==========================================
-# AI ረዳት (GEMINI - ምንም ቃል ሳይገደብ በራሱ ይመልሳል)
+# AI ረዳት (GEMINI)
 # ==========================================
 def _call_gemini_orthodox_ai(question_text: str) -> str:
     if not GEMINI_API_KEY or GEMINI_API_KEY == "የቀዳኸውን_GEMINI_API_KEY_እዚህ_ለጥፍ":
@@ -194,7 +210,7 @@ async def send_welcome_guide(target_message, context: ContextTypes.DEFAULT_TYPE)
     context.user_data["ai_mode"] = False
     await target_message.reply_text(
         "🙏 እንኳን ወደ ኢትዮጵያ ኦርቶዶክስ ተዋሕዶ የመዝሙር ቦት በሰላም መጡ!\n\n"
-        "• የመዝሙር ስም ወይም የዘማሪ ስም ይጻፉ\n"
+        "• የመዝሙር ስም፣ የዘማሪ ስም፣ የአልበም ወይም የበዓል ስም ይጻፉ\n"
         "• ከTikTok / Instagram / ሌላ ቦታ ቪዲዮ ወይም ሊንክ ይላኩ\n"
         "• የእምነትና የሥርዓት ጥያቄ ለመጠየቅ 🤖 AI ይንኩ።",
         reply_markup=main_bottom_keyboard(),
@@ -280,7 +296,7 @@ async def broadcast_greeting_message(target_message, context: ContextTypes.DEFAU
 
 
 # ==========================================
-# 3. 1 የሚመሳሰል መዝሙር ብቻ ማምጣት (STRICT SINGLE MATCH)
+# 3. የሚመሳሰሉ መዝሙሮችን ማምጣት (MULTI-ITEM CACHE + NEXT PAGINATION)
 # ==========================================
 def _relevance_score(title: str, zemari: str, query: str) -> int:
     q = (query or "").strip().lower()
@@ -318,16 +334,13 @@ def _relevance_score(title: str, zemari: str, query: str) -> int:
     return score
 
 
-def fetch_single_matching_mezmur(query_text: str) -> dict | None:
+def fetch_matching_mezmurs(query_text: str, limit: int = MAX_RESULTS_PER_QUERY) -> list[dict]:
     q = (query_text or "").strip()
     if not q:
-        return None
-
-    cache_key = f"single::{q.lower()}"
-    if cache_key in SEARCH_CACHE and SEARCH_CACHE[cache_key]:
-        return dict(SEARCH_CACHE[cache_key][0])
+        return []
 
     candidates: list[dict] = []
+    seen_ids: set[str] = set()
 
     if YOUTUBE_API_KEY and YOUTUBE_API_KEY != "የቀዳኸውን_API_KEY_እዚህ_ለጥፍ":
         url = "https://www.googleapis.com/youtube/v3/search"
@@ -335,7 +348,7 @@ def fetch_single_matching_mezmur(query_text: str) -> dict | None:
             "part": "snippet",
             "q": f"{q} ኦርቶዶክስ መዝሙር",
             "type": "video",
-            "maxResults": 3,
+            "maxResults": limit,
             "key": YOUTUBE_API_KEY,
         }
         try:
@@ -345,8 +358,9 @@ def fetch_single_matching_mezmur(query_text: str) -> dict | None:
             for item in data.get("items", []):
                 vid = (item.get("id") or {}).get("videoId")
                 snippet = item.get("snippet") or {}
-                if not vid:
+                if not vid or vid in seen_ids:
                     continue
+                seen_ids.add(vid)
                 candidates.append({
                     "id": vid,
                     "title": snippet.get("title") or "የተፈቀደ መዝሙር",
@@ -367,16 +381,20 @@ def fetch_single_matching_mezmur(query_text: str) -> dict | None:
         }
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(f"ytsearch3:{q} orthodox mezmur", download=False)
+                info = ydl.extract_info(f"ytsearch{limit}:{q} orthodox mezmur", download=False)
                 for entry in (info or {}).get("entries") or []:
                     if not entry:
                         continue
                     vid = entry.get("id") or ""
+                    unique_key = vid or (entry.get("title") or "")
+                    if not unique_key or unique_key in seen_ids:
+                        continue
+                    seen_ids.add(unique_key)
                     watch_url = entry.get("url") or (f"https://www.youtube.com/watch?v={vid}" if vid else None)
                     if watch_url and not watch_url.startswith("http"):
                         watch_url = f"https://www.youtube.com/watch?v={vid}"
                     candidates.append({
-                        "id": vid or entry.get("title"),
+                        "id": unique_key,
                         "title": entry.get("title") or "የተፈቀደ መዝሙር",
                         "zemari": entry.get("uploader") or entry.get("channel") or "",
                         "audio_file_id": None,
@@ -388,22 +406,28 @@ def fetch_single_matching_mezmur(query_text: str) -> dict | None:
             logger.warning("yt_dlp search failed: %s", exc)
 
     if not candidates:
-        return None
+        return []
 
-    best_item = None
-    best_score = -999
-    for item in candidates:
+    scored_entries = []
+    for idx, item in enumerate(candidates):
         s = _relevance_score(item.get("title") or "", item.get("zemari") or "", q)
-        if s > best_score:
-            best_score = s
-            best_item = item
+        scored_entries.append((s, idx, dict(item)))
 
-    chosen = dict(best_item if best_item else candidates[0])
-    SEARCH_CACHE[cache_key] = [dict(chosen)]
-    return chosen
+    scored_entries.sort(key=lambda pair: (-pair[0], pair[1]))
+    return [entry[2] for entry in scored_entries[:limit]]
 
 
-def inspect_social_link_to_single_mezmur(url: str) -> dict | None:
+def create_search_session(results: list[dict]) -> str:
+    session_id = uuid.uuid4().hex[:10]
+    SEARCH_CACHE[session_id] = results
+    if len(SEARCH_CACHE) > 300:
+        oldest_keys = list(SEARCH_CACHE.keys())[:-200]
+        for k in oldest_keys:
+            SEARCH_CACHE.pop(k, None)
+    return session_id
+
+
+def inspect_social_link_to_mezmurs(url: str) -> list[dict]:
     extracted_hint = ""
     try:
         with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True}) as ydl:
@@ -420,9 +444,9 @@ def inspect_social_link_to_single_mezmur(url: str) -> dict | None:
         logger.warning("Social link metadata inspection failed for %s: %s", url, exc)
 
     if extracted_hint:
-        item = fetch_single_matching_mezmur(extracted_hint)
-        if item:
-            return item
+        items = fetch_matching_mezmurs(extracted_hint)
+        if items:
+            return items
 
     tmp_dir = tempfile.mkdtemp(prefix="link_stt_")
     try:
@@ -431,15 +455,15 @@ def inspect_social_link_to_single_mezmur(url: str) -> dict | None:
             with open(aud_path, "rb") as af:
                 stt_text = transcribe_audio_bytes(af.read(), os.path.basename(aud_path))
             if stt_text:
-                item = fetch_single_matching_mezmur(stt_text)
-                if item:
-                    return item
+                items = fetch_matching_mezmurs(stt_text)
+                if items:
+                    return items
     except Exception as exc:
         logger.warning("Social link audio STT failed for %s: %s", url, exc)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    return None
+    return []
 
 
 # ==========================================
@@ -565,7 +589,14 @@ async def _prepare_both_media_paths(url: str, tmp_dir: str) -> tuple[str | None,
     return vid_path, aud_path
 
 
-async def send_full_mezmur(message, mezmur: dict, context: ContextTypes.DEFAULT_TYPE):
+async def send_full_mezmur(
+    message,
+    mezmur: dict,
+    context: ContextTypes.DEFAULT_TYPE,
+    session_id: str | None = None,
+    current_index: int = 0,
+    total_count: int = 1,
+):
     wait_msg = None
     try:
         wait_msg = await message.reply_text("⏳ እባክዎን ትንሽ ይጠብቁ፣ መዝሙሩ እየተዘጋጀ ነው...")
@@ -578,6 +609,14 @@ async def send_full_mezmur(message, mezmur: dict, context: ContextTypes.DEFAULT_
     header = f"🎵 {title}"
     if zemari:
         header += f"\n🎤 ዘማሪ: {zemari}"
+    if total_count > 1:
+        header += f"\n📌 ውጤት: {current_index + 1} / {total_count}"
+
+    nav_markup = (
+        next_mezmur_keyboard(session_id, current_index, total_count)
+        if session_id and total_count > 1
+        else None
+    )
 
     audio_source = mezmur.get("audio_file_id") or mezmur.get("audio_url")
     video_source = mezmur.get("video_file_id") or mezmur.get("video_url")
@@ -599,6 +638,7 @@ async def send_full_mezmur(message, mezmur: dict, context: ContextTypes.DEFAULT_
                             video=vf,
                             caption=f"{header}\n🎬 Video",
                             supports_streaming=True,
+                            reply_markup=nav_markup if not aud_path else None,
                         )
                     sent_video = True
                 except Exception as exc:
@@ -612,6 +652,7 @@ async def send_full_mezmur(message, mezmur: dict, context: ContextTypes.DEFAULT_
                             title=title[:64],
                             performer=zemari[:64] if zemari else None,
                             caption=f"{header}\n🎧 Audio",
+                            reply_markup=nav_markup,
                         )
                     sent_audio = True
                 except Exception as exc:
@@ -623,6 +664,7 @@ async def send_full_mezmur(message, mezmur: dict, context: ContextTypes.DEFAULT_
                         video=video_source,
                         caption=f"{header}\n🎬 Video",
                         supports_streaming=True,
+                        reply_markup=nav_markup if not audio_source else None,
                     )
                     sent_video = True
                 except Exception as exc:
@@ -635,6 +677,7 @@ async def send_full_mezmur(message, mezmur: dict, context: ContextTypes.DEFAULT_
                         title=title[:64],
                         performer=zemari[:64] if zemari else None,
                         caption=f"{header}\n🎧 Audio",
+                        reply_markup=nav_markup,
                     )
                     sent_audio = True
                 except Exception as exc:
@@ -642,9 +685,9 @@ async def send_full_mezmur(message, mezmur: dict, context: ContextTypes.DEFAULT_
 
         if not sent_video and not sent_audio:
             if video_source:
-                await message.reply_text(f"{header}\n\n▶️ Link: {video_source}")
+                await message.reply_text(f"{header}\n\n▶️ Link: {video_source}", reply_markup=nav_markup)
             else:
-                await message.reply_text(f"{header}\n\nℹ️ ለዚህ መዝሙር ፋይል ወይም ሊንክ አልተገኘም።")
+                await message.reply_text(f"{header}\n\nℹ️ ለዚህ መዝሙር ፋይል ወይም ሊንክ አልተገኘም።", reply_markup=nav_markup)
     finally:
         if wait_msg:
             try:
@@ -733,6 +776,46 @@ async def on_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await send_stars_invoice(query.message.chat_id, context.bot, amount)
         except ValueError:
             pass
+        return
+
+    if data.startswith("next_mezmur:"):
+        parts = data.split(":")
+        if len(parts) != 3:
+            return
+        session_id = parts[1]
+        try:
+            next_idx = int(parts[2])
+        except ValueError:
+            return
+
+        results = SEARCH_CACHE.get(session_id)
+        if not results:
+            await query.message.reply_text(
+                "ℹ️ የፍለጋው ውጤት ጊዜው አልፏል። እባክዎ የዘማሪውን ወይም የመዝሙሩን ስም እንደገና ይጻፉ።",
+                reply_markup=main_bottom_keyboard(),
+            )
+            return
+
+        if next_idx < 0 or next_idx >= len(results):
+            await query.message.reply_text(
+                "✅ ሌላ ተጨማሪ መዝሙር የለም። አዲስ ስም ወይም ቃል ጽፈው መፈለግ ይችላሉ።",
+                reply_markup=main_bottom_keyboard(),
+            )
+            return
+
+        try:
+            await query.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+
+        await send_full_mezmur(
+            query.message,
+            results[next_idx],
+            context,
+            session_id=session_id,
+            current_index=next_idx,
+            total_count=len(results),
+        )
 
 
 async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -793,19 +876,27 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     if any_url:
         wait_msg = None
         try:
-            wait_msg = await update.message.reply_text("⏳ ከሊንኩ የሚመሳሰለውን 1 መዝሙር እየፈለግሁ ነው...")
+            wait_msg = await update.message.reply_text("⏳ ከሊንኩ የሚመሳሰሉ መዝሙሮችን እየፈለግሁ ነው...")
         except Exception:
             pass
 
-        matched = await asyncio.to_thread(inspect_social_link_to_single_mezmur, any_url)
+        matched_list = await asyncio.to_thread(inspect_social_link_to_mezmurs, any_url)
         if wait_msg:
             try:
                 await wait_msg.delete()
             except Exception:
                 pass
 
-        if matched:
-            await send_full_mezmur(update.message, matched, context)
+        if matched_list:
+            session_id = create_search_session(matched_list)
+            await send_full_mezmur(
+                update.message,
+                matched_list[0],
+                context,
+                session_id=session_id,
+                current_index=0,
+                total_count=len(matched_list),
+            )
         else:
             await update.message.reply_text(
                 "ከዚህ ሊንክ ጋር የሚመሳሰል መዝሙር ማግኘት አልተቻለም። እባክዎ የመዝሙሩን ስም በጽሑፍ ይላኩ።",
@@ -819,15 +910,23 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     except Exception:
         pass
 
-    matched = await asyncio.to_thread(fetch_single_matching_mezmur, text)
+    matched_list = await asyncio.to_thread(fetch_matching_mezmurs, text)
     if wait_msg:
         try:
             await wait_msg.delete()
         except Exception:
             pass
 
-    if matched:
-        await send_full_mezmur(update.message, matched, context)
+    if matched_list:
+        session_id = create_search_session(matched_list)
+        await send_full_mezmur(
+            update.message,
+            matched_list[0],
+            context,
+            session_id=session_id,
+            current_index=0,
+            total_count=len(matched_list),
+        )
         return
 
     await update.message.reply_text(
@@ -882,7 +981,7 @@ async def handle_media_message(update: Update, context: ContextTypes.DEFAULT_TYP
             logger.warning("Media download/transcription failed: %s", exc)
             hint = ""
 
-    matched = await asyncio.to_thread(fetch_single_matching_mezmur, hint) if hint else None
+    matched_list = await asyncio.to_thread(fetch_matching_mezmurs, hint) if hint else []
 
     if wait_msg:
         try:
@@ -890,8 +989,16 @@ async def handle_media_message(update: Update, context: ContextTypes.DEFAULT_TYP
         except Exception:
             pass
 
-    if matched:
-        await send_full_mezmur(update.message, matched, context)
+    if matched_list:
+        session_id = create_search_session(matched_list)
+        await send_full_mezmur(
+            update.message,
+            matched_list[0],
+            context,
+            session_id=session_id,
+            current_index=0,
+            total_count=len(matched_list),
+        )
     else:
         await update.message.reply_text(
             "የላኩትን ቪዲዮ ወይም ድምጽ የሚመስል መዝሙር ማግኘት አልተቻለም። "
@@ -931,8 +1038,8 @@ def main():
     )
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_message))
 
-    logger.info("Starting Orthodox Tewahedo Telegram Mezmur Bot...")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    logger.info("Starting Orthodox Tewahedo Telegram Bot...")
+    app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
