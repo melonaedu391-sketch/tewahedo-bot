@@ -46,7 +46,7 @@ CHANNEL_USERNAME = (os.getenv("CHANNEL_USERNAME") or "@DeqiqeTinsaeOfficial").st
 CHANNEL_URL = f"https://t.me/{CHANNEL_USERNAME.lstrip('@')}"
 YOUTUBE_API_KEY = (
     os.getenv("YOUTUBE_API_KEY")
-    or "የቀዳኸውን_API_KEY_እዚህ_ለጥፍ"
+    or "AIzaSyCOdYr3Pua9nf3cEnXY-qKR90osDanzM-g"
 ).strip()
 GEMINI_API_KEY = (
     os.getenv("GEMINI_API_KEY")
