@@ -1,0 +1,5 @@
+python-telegram-bot>=21.0
+requests>=2.31.0
+yt-dlp>=2024.11.0
+SpeechRecognition>=3.10.0
+imageio-ffmpeg>=0.4.9
